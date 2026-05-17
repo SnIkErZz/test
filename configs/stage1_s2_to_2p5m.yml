@@ -1,147 +1,64 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/the-database/traiNNer-redux/refs/heads/master/schemas/redux-config.schema.json
 # =============================================================================
 # Stage 1: Sentinel-2 (10m) -> ~2.5m super-resolution (4x)
-# Framework: traiNNer-redux (the-database fork)
-# Generator: ESRGAN (RRDB, 23 blocks)
-# Strategy: Paired training from HR (Airbus/MASATI ~1.5-2.5m) + OTF degradation
-#           Optional unpaired real S2 chips fed to discriminator for domain anchoring
+# RTX 4080 Super (16GB VRAM), BF16, paired training with pre-synthesized S2-like LR
 # =============================================================================
 
 name: ship_sr_stage1_s2_to_2p5m_esrgan
 scale: 4
-num_gpu: 1                     # set to your GPU count
-manual_seed: 0
-deterministic: false           # set true only for strict reproducibility (slower)
-use_amp: true                  # mixed precision; faster + less VRAM
-amp_bf16: true                 # RTX 4080 Super (Ada) supports BF16 natively — more stable than FP16
+num_gpu: auto
+use_amp: true
+amp_bf16: true              # RTX 4080 Super (Ada) supports BF16 natively
+use_channels_last: true     # Reduces VRAM, speeds up training under AMP
+fast_matmul: false
+use_compile: false
 
-# -----------------------------------------------------------------------------
-# Datasets
-# -----------------------------------------------------------------------------
 datasets:
   train:
-    name: ships_hr_2p5m
-    type: PairedImageDataset    # paired GT/LQ from disk; OTF can also augment
-    dataroot_gt: C:/Users/User/Desktop/my_lab/satellite_exp/ship_sr_kit/data/stage1/hr   # HR ~1.5m: Airbus ship-bearing tiles
-    dataroot_lq: C:/Users/User/Desktop/my_lab/satellite_exp/ship_sr_kit/data/stage1/lr   # LR ~10m: synthesized via degrade_to_sentinel2.py
-                                    # (real S2-SHIPS chips used in discriminator, see paired_lq_prob)
-    io_backend:
-      type: disk
-    gt_size: 256                # HR crop side (pixels). 256 @ 2.5m = ~640m on ground
+    name: Ships HR 2.5m
+    type: pairedimagedataset
+    dataroot_gt: C:/Users/User/Desktop/my_lab/satellite_exp/ship_sr_kit/data/stage1/hr_2p5m
+    dataroot_lq: C:/Users/User/Desktop/my_lab/satellite_exp/ship_sr_kit/data/stage1/lr_2p5m
+
+    lq_size: 64               # LR 64 * scale 4 = 256 HR crop; HR file is 460 (room to crop)
     use_hflip: true
-    use_rot: true               # 90deg rotations only; safe for nadir satellite imagery
-    num_worker_per_gpu: 4       # Windows: 4 is a safe sweet spot; raise to 6 if RAM is plentiful
-    batch_size_per_gpu: 8       # 16GB VRAM (4080 Super) -- halved from the 4090 default
-    accum_iter: 2               # effective batch = 16 (same as 4090 default)
-    dataset_enlarge_ratio: 1
-    prefetch_mode: cuda
-    pin_memory: true
+    use_rot: true
 
-    # ---- On-the-fly degradation (Real-ESRGAN-style) -------------------------
-    # We KEEP OTF on top of paired LR so the model also sees varied degradations.
-    # Setting paired_lq_prob=0.5 means 50% of LR samples come from our pre-made
-    # Sentinel-2-mimicking degradations, 50% from OTF (variety).
-    use_otf: true
-    paired_lq_prob: 0.5         # 0.0 = pure OTF, 1.0 = pure paired, 0.5 = mixed
-    queue_size: 192             # 192 / 8 = 24 ✓ (must be multiple of batch_size_per_gpu)
-
-    # First-stage blur (simulates sensor PSF + atmospheric blur)
-    blur_kernel_size: 21
-    kernel_list: ['iso', 'aniso', 'generalized_iso', 'generalized_aniso', 'plateau_iso', 'plateau_aniso']
-    kernel_prob: [0.45, 0.25, 0.12, 0.03, 0.12, 0.03]
-    sinc_prob: 0.1
-    blur_sigma: [0.2, 3.0]
-    betag_range: [0.5, 4.0]
-    betap_range: [1.0, 2.0]
-
-    # First resize: probability of [up, down, keep]
-    resize_prob: [0.2, 0.7, 0.1]
-    resize_range: [0.15, 1.5]
-
-    # Noise (sensor + atmospheric scatter sim)
-    gaussian_noise_prob: 0.5
-    noise_range: [1, 25]
-    poisson_scale_range: [0.05, 2.5]    # signal-dependent shot noise
-    gray_noise_prob: 0.4
-
-    # JPEG compression (mimics JPEG-2000 distortion on S2 L2A products)
-    jpeg_range: [50, 95]
-
-    # Second degradation pass (less aggressive)
-    blur_kernel_size2: 11
-    kernel_list2: ['iso', 'aniso', 'generalized_iso', 'generalized_aniso', 'plateau_iso', 'plateau_aniso']
-    kernel_prob2: [0.45, 0.25, 0.12, 0.03, 0.12, 0.03]
-    sinc_prob2: 0.1
-    blur_sigma2: [0.2, 1.5]
-    betag_range2: [0.5, 4.0]
-    betap_range2: [1.0, 2.0]
-
-    resize_prob2: [0.3, 0.5, 0.2]
-    resize_range2: [0.3, 1.2]
-
-    gaussian_noise_prob2: 0.5
-    noise_range2: [1, 20]
-    poisson_scale_range2: [0.05, 2.0]
-    gray_noise_prob2: 0.4
-    jpeg_range2: [60, 95]
-
-    final_sinc_prob: 0.8         # sinc filter to mimic ringing artifacts
+    num_worker_per_gpu: 4     # Windows-friendly
+    batch_size_per_gpu: 8     # 16GB VRAM
+    accum_iter: 2             # effective batch = 16
 
   val:
-    name: ships_val
-    type: PairedImageDataset
-    dataroot_gt: C:/Users/User/Desktop/my_lab/satellite_exp/ship_sr_kit/data/stage1/val/hr
-    dataroot_lq: C:/Users/User/Desktop/my_lab/satellite_exp/ship_sr_kit/data/stage1/val/lr   # 100-pair held-out split (swap in S2-SHIPS later for honest eval)
-    io_backend:
-      type: disk
+    name: Ships Val
+    type: pairedimagedataset
+    dataroot_gt: C:/Users/User/Desktop/my_lab/satellite_exp/ship_sr_kit/data/stage1/val/hr_2p5m
+    dataroot_lq: C:/Users/User/Desktop/my_lab/satellite_exp/ship_sr_kit/data/stage1/val/lr_2p5m
 
-# -----------------------------------------------------------------------------
-# Generator (ESRGAN RRDB)
-# -----------------------------------------------------------------------------
 network_g:
   type: esrgan
   use_pixel_unshuffle: true
-  in_nc: 3
-  out_nc: 3
-  num_filters: 64
-  num_blocks: 23                # full-depth ESRGAN; use 12 (esrgan_lite) if VRAM-limited
 
-# -----------------------------------------------------------------------------
-# Discriminator (U-Net SN-Disc as in Real-ESRGAN -- robust for real-world inputs)
-# -----------------------------------------------------------------------------
 network_d:
   type: unetdiscriminatorsn
-  num_in_ch: 3
-  num_feat: 64
-  skip_connection: true
 
-# -----------------------------------------------------------------------------
-# Pretrain (highly recommended -- start from Real-ESRGAN x4 pretrain)
-# Download: https://github.com/xinntao/Real-ESRGAN/releases (RealESRGAN_x4plus.pth)
-# -----------------------------------------------------------------------------
 path:
   pretrain_network_g: C:/Users/User/Desktop/my_lab/satellite_exp/ship_sr_kit/models/pretrain/RealESRGAN_x4plus.pth
-  param_key_g: params_ema       # Real-ESRGAN releases store weights here
-  strict_load_g: false          # false in case of minor head mismatch
-  pretrain_network_d: ~          # train D from scratch is fine; or pass U-Net SN-Disc pretrain
+  param_key_g: params_ema
+  strict_load_g: false
   resume_state: ~
 
-# -----------------------------------------------------------------------------
-# Training
-# -----------------------------------------------------------------------------
 train:
-  total_iter: 200000
   ema_decay: 0.999
   grad_clip: true
-  warmup_iter: 1000
+  grad_clip_max_norm: 100
 
   optim_g:
-    type: Adam
+    type: AdamW
     lr: !!float 1e-4
     weight_decay: 0
     betas: [0.9, 0.99]
-
   optim_d:
-    type: Adam
+    type: AdamW
     lr: !!float 1e-4
     weight_decay: 0
     betas: [0.9, 0.99]
@@ -151,52 +68,31 @@ train:
     milestones: [50000, 100000, 150000, 180000]
     gamma: 0.5
 
-  # ---- Losses ---------------------------------------------------------------
+  total_iter: 200000
+  warmup_iter: 1000
+
   losses:
-    # Pixel L1 -- low weight, mostly anchors brightness
-    - type: L1Loss
+    - type: mssimloss
       loss_weight: 1.0
-      reduction: mean
-
-    # Perceptual VGG (Real-ESRGAN style: multi-layer)
-    - type: PerceptualLoss
-      layer_weights:
-        'conv1_2': 0.1
-        'conv2_2': 0.1
-        'conv3_4': 1.0
-        'conv4_4': 1.0
-        'conv5_4': 1.0
-      vgg_type: vgg19
-      use_input_norm: true
-      perceptual_weight: 1.0
-      style_weight: 0
-      range_norm: false
-      criterion: l1
-
-    # GAN loss (vanilla; ragan also OK)
-    - type: GANLoss
+    - type: perceptualloss
+      criterion: charbonnier
+      loss_weight: 0.5
+    - type: ganloss
       gan_type: vanilla
-      real_label_val: 1.0
-      fake_label_val: 0.0
-      loss_weight: !!float 1e-1
+      loss_weight: 0.1
 
-    # MS-SSIM (helps preserve ship edges at multiple scales)
-    - type: MSSSIMLoss
-      loss_weight: 1.0
-
-  # MixUp / CutBlur augmentations on the fly (helps generalization)
   use_moa: true
   moa_augs: ['none', 'mixup', 'cutmix', 'cutblur']
   moa_probs: [0.4, 0.2, 0.2, 0.2]
   moa_debug: false
 
-# -----------------------------------------------------------------------------
-# Validation / Logging
-# -----------------------------------------------------------------------------
 val:
   val_enabled: true
-  val_freq: !!float 5e3
+  val_freq: 5000
   save_img: true
+  tile_size: 0
+  tile_overlap: 8
+  metrics_enabled: true
   metrics:
     psnr:
       type: calculate_psnr
@@ -209,12 +105,6 @@ val:
 
 logger:
   print_freq: 100
-  save_checkpoint_freq: !!float 5e3
+  save_checkpoint_freq: 5000
+  save_checkpoint_format: safetensors
   use_tb_logger: true
-  wandb:
-    project: ~
-    resume_id: ~
-
-dist_params:
-  backend: nccl
-  port: 29500
