@@ -1,0 +1,221 @@
+# =============================================================================
+# Stage 2: ~2.5m -> ~0.3m super-resolution (8x)
+# Framework: traiNNer-redux (the-database fork)
+# Generator: ESRGAN (RRDB, 23 blocks) at scale=8
+# Strategy: HR = xView (0.3m) + FGSD (0.12-1.93m filtered to <=0.5m)
+#           LR = synthesized via degrade_to_2p5m.py + heavy OTF
+#           Perceptual loss tuned for ship features (DISTS or ship-classifier-VGG)
+# =============================================================================
+
+name: ship_sr_stage2_2p5m_to_0p3m_esrgan
+scale: 8
+num_gpu: 1
+manual_seed: 0
+deterministic: false
+use_amp: true
+amp_bf16: true                 # RTX 4080 Super (Ada) — BF16 is faster + more stable than FP16
+
+# -----------------------------------------------------------------------------
+# Datasets
+# -----------------------------------------------------------------------------
+datasets:
+  train:
+    name: ships_hr_0p3m
+    type: PairedImageDataset
+    dataroot_gt: /data/stage2/hr   # xView 0.3m ship tiles + FGSD <=0.5m + VHRShips 0.43m
+    dataroot_lq: /data/stage2/lr   # synthesized ~2.5m via degrade_to_2p5m.py
+    io_backend:
+      type: disk
+    gt_size: 384                # 384 @ 0.3m = 115m on ground (covers a large vessel + context)
+    use_hflip: true
+    use_rot: true
+    num_worker_per_gpu: 4       # Windows-friendly
+    batch_size_per_gpu: 4       # 16GB VRAM (4080 Super): 384px GT @ 8x is the heaviest combo
+    accum_iter: 4               # effective batch = 16 (same as 4090 default)
+    dataset_enlarge_ratio: 1
+    prefetch_mode: cuda
+    pin_memory: true
+
+    # OTF degradations -- stage2 LR is "intermediate-quality satellite",
+    # so degradations are lighter than stage1
+    use_otf: true
+    paired_lq_prob: 0.6
+    queue_size: 192             # 192 / 4 = 48 ✓
+
+    blur_kernel_size: 15
+    kernel_list: ['iso', 'aniso', 'generalized_iso', 'generalized_aniso', 'plateau_iso', 'plateau_aniso']
+    kernel_prob: [0.45, 0.25, 0.12, 0.03, 0.12, 0.03]
+    sinc_prob: 0.05
+    blur_sigma: [0.2, 2.0]
+    betag_range: [0.5, 4.0]
+    betap_range: [1.0, 2.0]
+
+    resize_prob: [0.3, 0.5, 0.2]
+    resize_range: [0.5, 1.2]
+
+    gaussian_noise_prob: 0.4
+    noise_range: [1, 15]
+    poisson_scale_range: [0.05, 1.5]
+    gray_noise_prob: 0.3
+    jpeg_range: [70, 95]
+
+    blur_kernel_size2: 9
+    kernel_list2: ['iso', 'aniso', 'generalized_iso', 'generalized_aniso', 'plateau_iso', 'plateau_aniso']
+    kernel_prob2: [0.45, 0.25, 0.12, 0.03, 0.12, 0.03]
+    sinc_prob2: 0.05
+    blur_sigma2: [0.2, 1.0]
+    betag_range2: [0.5, 4.0]
+    betap_range2: [1.0, 2.0]
+
+    resize_prob2: [0.3, 0.5, 0.2]
+    resize_range2: [0.6, 1.1]
+
+    gaussian_noise_prob2: 0.4
+    noise_range2: [1, 10]
+    poisson_scale_range2: [0.05, 1.0]
+    gray_noise_prob2: 0.3
+    jpeg_range2: [75, 95]
+
+    final_sinc_prob: 0.5
+
+  val:
+    name: ships_val_0p3m
+    type: PairedImageDataset
+    dataroot_gt: /data/stage2/val/hr
+    dataroot_lq: /data/stage2/val/lr
+    io_backend:
+      type: disk
+
+# -----------------------------------------------------------------------------
+# Generator -- ESRGAN at 8x
+# Note: ESRGAN officially supports scale=8 via pixel_unshuffle + 3x upsample blocks
+# -----------------------------------------------------------------------------
+network_g:
+  type: esrgan
+  use_pixel_unshuffle: true
+  in_nc: 3
+  out_nc: 3
+  num_filters: 64
+  num_blocks: 23
+
+network_d:
+  type: unetdiscriminatorsn
+  num_in_ch: 3
+  num_feat: 64
+  skip_connection: true
+
+# -----------------------------------------------------------------------------
+# Pretrain
+# Option A: train PSNR-pretrain first (config with only L1Loss, no GAN, 100k iters)
+# Option B: start from a community-trained 8x model on OpenModelDB (recommended)
+#           https://openmodeldb.info/ -> filter by scale=8 + RRDB/ESRGAN
+# -----------------------------------------------------------------------------
+path:
+  pretrain_network_g: /models/pretrain/8x_remacri_or_psnr_pretrain.pth
+  param_key_g: params_ema
+  strict_load_g: false
+  pretrain_network_d: ~
+  resume_state: ~
+
+# -----------------------------------------------------------------------------
+# Training
+# -----------------------------------------------------------------------------
+train:
+  total_iter: 300000           # 8x is harder, train longer
+  ema_decay: 0.999
+  grad_clip: true
+  warmup_iter: 2000
+
+  optim_g:
+    type: Adam
+    lr: !!float 1e-4
+    weight_decay: 0
+    betas: [0.9, 0.99]
+
+  optim_d:
+    type: Adam
+    lr: !!float 1e-4
+    weight_decay: 0
+    betas: [0.9, 0.99]
+
+  scheduler:
+    type: MultiStepLR
+    milestones: [75000, 150000, 225000, 270000]
+    gamma: 0.5
+
+  losses:
+    # Pixel
+    - type: L1Loss
+      loss_weight: 1.0
+      reduction: mean
+
+    # Perceptual VGG -- weight deeper layers higher to encourage semantic ship features
+    - type: PerceptualLoss
+      layer_weights:
+        'conv1_2': 0.05
+        'conv2_2': 0.1
+        'conv3_4': 1.0
+        'conv4_4': 1.5
+        'conv5_4': 1.5
+      vgg_type: vgg19
+      use_input_norm: true
+      perceptual_weight: 1.0
+      style_weight: 0
+      range_norm: false
+      criterion: l1
+
+    # DISTS -- a more perceptually faithful texture loss than VGG-only
+    # (textures of decks, containers, cranes are well captured by DISTS)
+    - type: DISTSLoss
+      loss_weight: 0.5
+      as_loss: true
+
+    # GAN
+    - type: GANLoss
+      gan_type: vanilla
+      real_label_val: 1.0
+      fake_label_val: 0.0
+      loss_weight: !!float 1e-1
+
+    # MS-SSIM for multi-scale edge fidelity (ship hulls)
+    - type: MSSSIMLoss
+      loss_weight: 1.0
+
+    # Optional: HSLuv color loss -- helps with realistic deck/sea color
+    - type: HSLuvLoss
+      loss_weight: 0.5
+      criterion: l1
+
+  use_moa: true
+  moa_augs: ['none', 'mixup', 'cutmix', 'cutblur']
+  moa_probs: [0.5, 0.15, 0.15, 0.2]
+  moa_debug: false
+
+# -----------------------------------------------------------------------------
+# Validation
+# -----------------------------------------------------------------------------
+val:
+  val_enabled: true
+  val_freq: !!float 5e3
+  save_img: true
+  metrics:
+    psnr:
+      type: calculate_psnr
+      crop_border: 8
+      test_y_channel: false
+    ssim:
+      type: calculate_ssim
+      crop_border: 8
+      test_y_channel: false
+
+logger:
+  print_freq: 100
+  save_checkpoint_freq: !!float 5e3
+  use_tb_logger: true
+  wandb:
+    project: ~
+    resume_id: ~
+
+dist_params:
+  backend: nccl
+  port: 29501
