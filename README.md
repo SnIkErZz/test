@@ -185,3 +185,6 @@ for *visual classification* of large vessels, not for legal/measurement use.
 5. **For domain-aware training (advanced):** modify the discriminator dataloader
    to also pull from `/data/stage1/val/lr` (real S2 chips). This is unpaired
    anchoring — the discriminator sees real S2 statistics, pushing G to match.
+
+
+python train.py --auto_resume -opt options\train\ESRGAN\stage1_s2_to_2p5m.yml
